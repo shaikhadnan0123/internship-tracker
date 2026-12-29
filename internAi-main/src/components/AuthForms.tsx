@@ -41,10 +41,16 @@ export function LoginForm({ onSubmit, onToggleToSignUp, onCancel }: LoginFormPro
       }
 
       // Retrieve profile details from Firestore
-      const docRef = doc(db, 'users', cred.user.uid);
-      const docSnap = await getDoc(docRef);
-      
-      onSubmit(docSnap.exists() ? docSnap.data() : null);
+      let profileData: any = null;
+      try {
+        const docRef = doc(db, 'users', cred.user.uid);
+        const docSnap = await getDoc(docRef);
+        profileData = docSnap.exists() ? docSnap.data() : null;
+      } catch (firestoreErr) {
+        console.warn('Firestore profile lookup warning during login:', firestoreErr);
+      }
+
+      onSubmit(profileData);
     } catch (err: any) {
       if (err.code === 'auth/invalid-credential' || err.code === 'auth/wrong-password' || err.code === 'auth/user-not-found') {
         setError('Invalid email or password.');

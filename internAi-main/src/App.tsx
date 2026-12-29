@@ -27,6 +27,7 @@ export default function App() {
     return localStorage.getItem('intern_is_logged_in') === 'true';
   });
   const [isAuthLoading, setIsAuthLoading] = useState<boolean>(true);
+  const [isEmailVerified, setIsEmailVerified] = useState<boolean>(true);
 
   // Navigation active view
   const [activeView, setActiveView] = useState<string>('feed');
@@ -85,10 +86,10 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (activeView === 'tracker') {
+    if (activeView === 'tracker' && isLoggedIn && isEmailVerified) {
       loadTrackerData();
     }
-  }, [activeView]);
+  }, [activeView, isLoggedIn, isEmailVerified]);
 
   const handleAddApplication = async (data: {
     company: string;
@@ -147,12 +148,12 @@ export default function App() {
     }
   };
 
-  const [isEmailVerified, setIsEmailVerified] = useState<boolean>(true);
-
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       if (user) {
         setIsEmailVerified(user.emailVerified);
+        setIsLoggedIn(true);
+        localStorage.setItem('intern_is_logged_in', 'true');
         try {
           const docRef = doc(db, 'users', user.uid);
           const docSnap = await getDoc(docRef);
@@ -175,8 +176,6 @@ export default function App() {
             await setDoc(docRef, defaultProfile);
             setProfile(defaultProfile);
           }
-          setIsLoggedIn(true);
-          localStorage.setItem('intern_is_logged_in', 'true');
         } catch (error) {
           console.error("Firestore user fetch/create error:", error);
         }
@@ -194,6 +193,7 @@ export default function App() {
     setIsLoggedIn(true);
     localStorage.setItem('intern_is_logged_in', 'true');
     if (registeredData) {
+      setProfile(registeredData);
       addToast(`Welcome to internAi, ${registeredData.name}!`);
     } else {
       addToast("Welcome back to internAi!");
@@ -204,6 +204,8 @@ export default function App() {
     try {
       await signOut(auth);
       setIsLoggedIn(false);
+      setApplications([]);
+      setTrackerStats(null);
       localStorage.removeItem('intern_is_logged_in');
       addToast("Logged out successfully.", "info");
     } catch (error) {
@@ -584,6 +586,7 @@ export default function App() {
                 try {
                   await auth.currentUser?.reload();
                   if (auth.currentUser?.emailVerified) {
+                    await auth.currentUser.getIdToken(true);
                     setIsEmailVerified(true);
                     addToast("Email successfully verified! Welcome to your workspace.", "success");
                   } else {

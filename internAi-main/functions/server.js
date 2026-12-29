@@ -46,16 +46,19 @@ import_module.default.prototype.require = function(id) {
   return originalRequire.apply(this, arguments);
 };
 var envPaths = [
+  import_path.default.resolve(process.cwd(), ".env.local"),
   import_path.default.resolve(process.cwd(), ".env"),
+  import_path.default.resolve(__dirname, ".env.local"),
   import_path.default.resolve(__dirname, ".env"),
+  import_path.default.resolve(__dirname, "..", ".env.local"),
   import_path.default.resolve(__dirname, "..", ".env"),
+  import_path.default.resolve(__dirname, "..", "..", ".env.local"),
   import_path.default.resolve(__dirname, "..", "..", ".env")
 ];
 for (const envPath of envPaths) {
   if (import_fs.default.existsSync(envPath)) {
     import_dotenv.default.config({ path: envPath });
     console.log(`[Env] Loaded environment variables from: ${envPath}`);
-    break;
   }
 }
 var app = (0, import_express.default)();
@@ -68,10 +71,14 @@ app.use((req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   if (process.env.NODE_ENV === "production") {
-    res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
-    if (req.headers["x-forwarded-proto"] !== "https") {
-      console.info(`[HTTPS Redirect] Redirecting unsecure request to HTTPS for ${req.headers.host}${req.url}`);
-      return res.redirect(301, `https://${req.headers.host}${req.url}`);
+    const host = req.headers.host || "";
+    const isLocalHost = host.startsWith("localhost") || host.startsWith("127.0.0.1") || host.startsWith("[::1]");
+    if (!isLocalHost) {
+      res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+      if (req.headers["x-forwarded-proto"] === "http") {
+        console.info(`[HTTPS Redirect] Redirecting unsecure request to HTTPS for ${host}${req.url}`);
+        return res.redirect(308, `https://${host}${req.url}`);
+      }
     }
   }
   next();
@@ -108,7 +115,15 @@ var apiRateLimiter = rateLimiter(100, 6e4, "Tracker API");
 var aiRateLimiter = rateLimiter(20, 6e4, "AI Coach API");
 app.use("/api/ai/", aiRateLimiter);
 app.use("/api/", apiRateLimiter);
-var FIREBASE_API_KEY = process.env.FIREBASE_API_KEY || "AIzaSyBQWa84xtBpiXHfIf8cgtjQwanF5gJjfEQ";
+var DEFAULT_FIREBASE_CONFIG = {
+  apiKey: "AIzaSyCefod-7oWmM185JINXeC7lzvt921NvizE",
+  authDomain: "intern-tracker-dev.firebaseapp.com",
+  projectId: "intern-tracker-dev",
+  storageBucket: "intern-tracker-dev.firebasestorage.app",
+  messagingSenderId: "129789603460",
+  appId: "1:129789603460:web:a5876c547b1380b2205cd1"
+};
+var FIREBASE_API_KEY = process.env.FIREBASE_API_KEY || process.env.VITE_FIREBASE_API_KEY || DEFAULT_FIREBASE_CONFIG.apiKey;
 async function verifyFirebaseToken(req, res, next) {
   if (!req.path.startsWith("/api/")) {
     return next();
@@ -125,7 +140,11 @@ async function verifyFirebaseToken(req, res, next) {
     console.warn(`[Security Warning] Unauthenticated access attempt to ${req.method} ${req.path} from IP ${req.ip}`);
     return res.status(401).json({ error: "Access denied. Authentication token is missing or invalid." });
   }
-  const token = authHeader.split("Bearer ")[1];
+  const token = authHeader.slice("Bearer ".length).trim();
+  if (!token || token === "null" || token === "undefined") {
+    console.warn(`[Security Warning] Empty or malformed bearer token on ${req.method} ${req.path} from IP ${req.ip}`);
+    return res.status(401).json({ error: "Access denied. Authentication token is missing or invalid." });
+  }
   try {
     const verifyUrl = `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${FIREBASE_API_KEY}`;
     const response = await fetch(verifyUrl, {
@@ -134,8 +153,14 @@ async function verifyFirebaseToken(req, res, next) {
       body: JSON.stringify({ idToken: token })
     });
     if (!response.ok) {
-      const err = await response.json();
-      console.warn(`[Auth Violation] Token verification failed for IP ${req.ip}:`, err.error?.message || response.statusText);
+      const err = await response.json().catch(() => ({}));
+      const errMsg = err?.error?.message || response.statusText;
+      const isKeyConfigError = errMsg.includes("API key not valid") || err?.error?.details?.some((d) => d?.reason === "API_KEY_INVALID");
+      if (isKeyConfigError) {
+        console.error(`[Auth Config Error] Server FIREBASE_API_KEY is invalid:`, errMsg);
+        return res.status(500).json({ error: "Server authentication configuration error." });
+      }
+      console.warn(`[Auth Violation] Token verification failed for IP ${req.ip}:`, errMsg);
       return res.status(401).json({ error: "Session expired or invalid token. Please sign in again." });
     }
     const data = await response.json();
@@ -1022,13 +1047,17 @@ app.all([
   const backendUrl = `${FLASK_BACKEND_URL}${req.originalUrl}`;
   console.log(`[Proxy] Forwarding ${req.method} request to: ${backendUrl}`);
   try {
+    const proxyHeaders = {
+      "Content-Type": "application/json",
+      "X-User-Id": req.userId || "",
+      "X-Internal-Token": process.env.INTERNAL_AUTH_TOKEN || ""
+    };
+    if (req.headers.authorization) {
+      proxyHeaders["Authorization"] = req.headers.authorization;
+    }
     const fetchOptions = {
       method: req.method,
-      headers: {
-        "Content-Type": "application/json",
-        "X-User-Id": req.userId || "",
-        "X-Internal-Token": process.env.INTERNAL_AUTH_TOKEN || ""
-      }
+      headers: proxyHeaders
     };
     if (req.method !== "GET" && req.method !== "HEAD") {
       fetchOptions.body = JSON.stringify(req.body);
@@ -1059,23 +1088,23 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = import_path.default.join(process.cwd(), "dist");
+    const distPath = import_fs.default.existsSync(import_path.default.join(process.cwd(), "dist", "index.html")) ? import_path.default.join(process.cwd(), "dist") : __dirname;
     app.use(import_express.default.static(distPath, { index: false }));
-    const fs2 = require("fs");
     const indexPath = import_path.default.join(distPath, "index.html");
     app.get("*", (req, res) => {
       try {
-        let html = fs2.readFileSync(indexPath, "utf8");
+        let html = import_fs.default.readFileSync(indexPath, "utf8");
+        const runtimeFirebaseConfig = {
+          apiKey: process.env.VITE_FIREBASE_API_KEY || process.env.FIREBASE_API_KEY || DEFAULT_FIREBASE_CONFIG.apiKey,
+          authDomain: process.env.VITE_FIREBASE_AUTH_DOMAIN || DEFAULT_FIREBASE_CONFIG.authDomain,
+          projectId: process.env.VITE_FIREBASE_PROJECT_ID || DEFAULT_FIREBASE_CONFIG.projectId,
+          storageBucket: process.env.VITE_FIREBASE_STORAGE_BUCKET || DEFAULT_FIREBASE_CONFIG.storageBucket,
+          messagingSenderId: process.env.VITE_FIREBASE_MESSAGING_SENDER_ID || DEFAULT_FIREBASE_CONFIG.messagingSenderId,
+          appId: process.env.VITE_FIREBASE_APP_ID || DEFAULT_FIREBASE_CONFIG.appId
+        };
         const configScript = `
 <script>
-  window.FIREBASE_CONFIG = {
-    apiKey: "${process.env.VITE_FIREBASE_API_KEY || process.env.FIREBASE_API_KEY || "AIzaSyBQWa84xtBpiXHfIf8cgtjQwanF5gJjfEQ"}",
-    authDomain: "${process.env.VITE_FIREBASE_AUTH_DOMAIN || "vivid-grove-479413-f8.firebaseapp.com"}",
-    projectId: "${process.env.VITE_FIREBASE_PROJECT_ID || "vivid-grove-479413-f8"}",
-    storageBucket: "${process.env.VITE_FIREBASE_STORAGE_BUCKET || "vivid-grove-479413-f8.firebasestorage.app"}",
-    messagingSenderId: "${process.env.VITE_FIREBASE_MESSAGING_SENDER_ID || "278616152276"}",
-    appId: "${process.env.VITE_FIREBASE_APP_ID || "1:278616152276:web:ce4225b78587d394934341"}"
-  };
+  window.FIREBASE_CONFIG = ${JSON.stringify(runtimeFirebaseConfig)};
 </script>
 </head>`;
         html = html.replace("</head>", configScript);
